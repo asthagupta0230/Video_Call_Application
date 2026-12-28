@@ -9,18 +9,22 @@ export const registerSignaling = (io) => {
 
     io.on("connection", (socket) => {
 
-        console.log("User connected:", socket.id);
+        // Identity comes from verified JWT middleware
+        const userId = socket.data.userId;
 
-        // Register User
-        socket.on("register-user", (userId) => {
+        if (!userId) {
+            console.error("Unauthenticated socket rejected:", socket.id);
+            socket.disconnect(true);
+            return;
+        }
 
-            socket.join(`user:${userId}`);
-            socket.data.userId = userId;
+        // Automatically register authenticated user
+        socket.join(`user:${userId}`);
 
-            console.log("Registered user:", userId);
-        });
+        console.log("Authenticated user connected:", userId);
+        console.log("Socket ID:", socket.id);
 
-        // Check whether a user is busy
+        // Check whether a socket is busy
         const isBusy = (socketId) => {
             return (
                 activeCalls.has(socketId) ||
@@ -88,18 +92,24 @@ export const registerSignaling = (io) => {
         };
 
         // Start Call
-        socket.on("call-user", async ({ targetUserId, callerName }) => {
+        socket.on("call-user", async ({ targetUserId }) => {
 
             try {
 
-                if (!socket.data.userId) {
+                if (!targetUserId || typeof targetUserId !== "string") {
+                    socket.emit("user-not-found");
+                    return;
+                }
+
+                // Prevent calling yourself
+                if (targetUserId === userId) {
                     socket.emit("user-not-found");
                     return;
                 }
 
                 // Check caller availability
                 const callerSockets = await io
-                    .in(`user:${socket.data.userId}`)
+                    .in(`user:${userId}`)
                     .fetchSockets();
 
                 if (callerSockets.some(s => isBusy(s.id))) {
@@ -134,12 +144,12 @@ export const registerSignaling = (io) => {
 
                 // Send incoming call
                 io.to(receiver.id).emit("incoming-call", {
-                    callerId: socket.data.userId,
+                    callerId: userId,
                     callerSocketId: socket.id,
-                    callerName
+                    callerName: socket.data.email
                 });
 
-                // Start 30-second timeout
+                // Start timeout
                 const timeout = setTimeout(() => {
 
                     if (pendingCalls.get(socket.id) === receiver.id) {
@@ -147,10 +157,7 @@ export const registerSignaling = (io) => {
                         clearPendingTimer(socket.id);
                         clearPendingCall(socket.id);
 
-                        // Notify caller
                         io.to(socket.id).emit("call-timeout");
-
-                        // Notify receiver
                         io.to(receiver.id).emit("call-ended");
 
                         console.log(
@@ -182,14 +189,11 @@ export const registerSignaling = (io) => {
                 return;
             }
 
-            // Stop timeout
             clearPendingTimer(socket.id);
 
-            // Remove pending reservation
             pendingCalls.delete(socket.id);
             pendingCalls.delete(callerSocketId);
 
-            // Move users to active calls
             activeCalls.set(socket.id, callerSocketId);
             activeCalls.set(callerSocketId, socket.id);
 
@@ -261,14 +265,14 @@ export const registerSignaling = (io) => {
         });
 
         // End Call
-        socket.on("end-call", ({ targetSocketId }) => {
+        socket.on("end-call", () => {
 
             clearPendingTimer(socket.id);
 
+            // Only end the call associated with this socket
             const peerId =
                 activeCalls.get(socket.id) ||
-                pendingCalls.get(socket.id) ||
-                targetSocketId;
+                pendingCalls.get(socket.id);
 
             if (peerId) {
                 io.to(peerId).emit("call-ended");
@@ -283,7 +287,7 @@ export const registerSignaling = (io) => {
         // Disconnect
         socket.on("disconnect", () => {
 
-            console.log("User disconnected:", socket.id);
+            console.log("User disconnected:", userId, socket.id);
 
             clearPendingTimer(socket.id);
 

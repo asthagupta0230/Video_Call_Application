@@ -7,6 +7,7 @@ import pool from "./config/db.js";
 import { registerSignaling } from "./socket/signaling.js";
 import authRoutes from "./routes/authRoutes.js";
 import authMiddleware from "./middleware/authMiddleware.js";
+import socketAuthMiddleware from "./middleware/socketAuthMiddleware.js";
 dotenv.config();
 if (!process.env.JWT_SECRET) {
     throw new Error("JWT_SECRET is missing from .env");
@@ -31,7 +32,7 @@ const io = new Server(server, {
     }
 });
 
-
+io.use(socketAuthMiddleware);
 
 app.get("/", (req, res) => {
     res.send("Video Calling Server is running");
@@ -57,12 +58,36 @@ app.get("/api/db-test", async (req, res) => {
 });
 
 // PROTECTED ROUTE - Verify logged-in user
-app.get("/api/auth/me", authMiddleware, (req, res) => {
-    res.status(200).json({
-        success: true,
-        message: "Authentication successful",
-        user: req.user
-    });
+app.get("/api/auth/me", authMiddleware, async (req, res) => {
+    try {
+        const result = await pool.query(
+            `SELECT id, username, email
+             FROM users
+             WHERE id = $1`,
+            [req.user.id]
+        );
+
+        if (result.rows.length === 0) {
+            return res.status(401).json({
+                success: false,
+                message: "User account not found"
+            });
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: "Authentication successful",
+            user: result.rows[0]
+        });
+
+    } catch (error) {
+        console.error("Session verification error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Session verification failed"
+        });
+    }
 });
 
 registerSignaling(io);

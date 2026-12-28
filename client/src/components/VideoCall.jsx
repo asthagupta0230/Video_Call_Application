@@ -10,7 +10,6 @@ function VideoCall() {
     const remoteSocketRef = useRef(null);
     const pendingCandidatesRef = useRef([]);
 
-    const [userId, setUserId] = useState("");
     const [targetUserId, setTargetUserId] = useState("");
     const [callStatus, setCallStatus] = useState("Idle");
     const [isMuted, setIsMuted] = useState(false);
@@ -158,21 +157,15 @@ function VideoCall() {
         return pc;
     };
 
-    // Register User
-    const registerUser = () => {
-        if (!userId.trim()) {
-            alert("Enter your user ID");
-            return;
-        }
-
-        socket.emit("register-user", userId.trim());
-        setCallStatus("Registered");
-    };
-
     // Start Video Call
     const startCall = async () => {
         if (!targetUserId.trim()) {
             alert("Enter receiver user ID");
+            return;
+        }
+
+        if (!socket.connected) {
+            setCallStatus("Socket not connected");
             return;
         }
 
@@ -184,11 +177,11 @@ function VideoCall() {
             setCallStatus("Calling...");
 
             socket.emit("call-user", {
-                targetUserId: targetUserId.trim(),
-                callerName: userId
+                targetUserId: targetUserId.trim()
             });
+
         } catch (error) {
-            console.error(error);
+            console.error("Call start failed:", error);
         }
     };
 
@@ -222,9 +215,7 @@ function VideoCall() {
 
     // End Call
     const endCall = () => {
-        socket.emit("end-call", {
-            targetSocketId: remoteSocketRef.current
-        });
+        socket.emit("end-call");
 
         cleanupCall();
         setCallStatus("Call ended");
@@ -232,14 +223,19 @@ function VideoCall() {
 
     // Socket.IO Event Listeners
     useEffect(() => {
-        // Incoming Call
-        const onIncomingCall = ({ callerId, callerSocketId }) => {
-    console.log("Incoming call received:", callerId);
 
-    remoteSocketRef.current = callerSocketId;
-    setIncomingCaller(callerId);
-    setCallStatus("Incoming Call");
-};
+        // Incoming Call
+        const onIncomingCall = ({
+            callerId,
+            callerSocketId,
+            callerName
+        }) => {
+            console.log("Incoming call received:", callerId);
+
+            remoteSocketRef.current = callerSocketId;
+            setIncomingCaller(callerName || callerId);
+            setCallStatus("Incoming Call");
+        };
 
         // Call Accepted
         const onCallAccepted = async ({ receiverSocketId }) => {
@@ -256,6 +252,7 @@ function VideoCall() {
                     targetSocketId: receiverSocketId,
                     offer: pc.localDescription
                 });
+
             } catch (error) {
                 console.error("Offer creation failed:", error);
             }
@@ -268,27 +265,29 @@ function VideoCall() {
         };
 
         // Call Timeout
-const onCallTimeout = () => {
-    console.log("Call timed out");
+        const onCallTimeout = () => {
+            console.log("Call timed out");
 
-    cleanupCall();
-    setCallStatus("No answer");
-};
-       // User Busy
-const onUserBusy = () => {
-    console.log("User is busy");
+            cleanupCall();
+            setCallStatus("No answer");
+        };
 
-    cleanupCall();
-    setCallStatus("User is busy");
-};
+        // User Busy
+        const onUserBusy = () => {
+            console.log("User is busy");
 
-// User Not Found
-const onUserNotFound = () => {
-    console.log("User is not online");
+            cleanupCall();
+            setCallStatus("User is busy");
+        };
 
-    cleanupCall();
-    setCallStatus("User is not online");
-};
+        // User Not Found
+        const onUserNotFound = () => {
+            console.log("User is not online");
+
+            cleanupCall();
+            setCallStatus("User is not online");
+        };
+
         // Receive WebRTC Offer
         const onOffer = async ({ offer, senderId }) => {
             try {
@@ -315,6 +314,7 @@ const onUserNotFound = () => {
                 }
 
                 pendingCandidatesRef.current = [];
+
             } catch (error) {
                 console.error("Offer handling failed:", error);
             }
@@ -330,6 +330,7 @@ const onUserNotFound = () => {
                         new RTCSessionDescription(answer)
                     );
                 }
+
             } catch (error) {
                 console.error("Answer handling failed:", error);
             }
@@ -348,6 +349,7 @@ const onUserNotFound = () => {
                 await pc.addIceCandidate(
                     new RTCIceCandidate(candidate)
                 );
+
             } catch (error) {
                 console.error("ICE candidate error:", error);
             }
@@ -383,6 +385,20 @@ const onUserNotFound = () => {
             socket.off("ice-candidate", onIceCandidate);
             socket.off("call-ended", onCallEnded);
             socket.off("call-timeout", onCallTimeout);
+
+            // Stop camera and microphone when component unmounts
+            if (pcRef.current) {
+                pcRef.current.close();
+                pcRef.current = null;
+            }
+
+            if (localStreamRef.current) {
+                localStreamRef.current.getTracks().forEach(track => {
+                    track.stop();
+                });
+
+                localStreamRef.current = null;
+            }
         };
     }, []);
 
@@ -391,18 +407,6 @@ const onUserNotFound = () => {
             <h1>Video Calling Application</h1>
 
             <p>Status: {callStatus}</p>
-
-            <input
-                placeholder="Enter your user ID"
-                value={userId}
-                onChange={e => setUserId(e.target.value)}
-            />
-
-            <button onClick={registerUser}>
-                Register User
-            </button>
-
-            <br /><br />
 
             <input
                 placeholder="Enter receiver user ID"
@@ -415,21 +419,21 @@ const onUserNotFound = () => {
             </button>
 
             {/* Incoming Call UI */}
-           {incomingCaller && (
-    <div>
-        <h2>Incoming Video Call</h2>
+            {incomingCaller && (
+                <div>
+                    <h2>Incoming Video Call</h2>
 
-        <p>{incomingCaller} is calling you...</p>
+                    <p>{incomingCaller} is calling you...</p>
 
-        <button onClick={acceptCall}>
-            Accept Call
-        </button>
+                    <button onClick={acceptCall}>
+                        Accept Call
+                    </button>
 
-        <button onClick={rejectCall}>
-            Reject Call
-        </button>
-    </div>
-)}
+                    <button onClick={rejectCall}>
+                        Reject Call
+                    </button>
+                </div>
+            )}
 
             <br /><br />
 
