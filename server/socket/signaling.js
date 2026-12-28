@@ -1,15 +1,154 @@
 
+import { randomUUID } from "crypto";
+
 const activeCalls = new Map();
 const pendingCalls = new Map();
-const pendingCallTimers = new Map();
+const userCalls = new Map();
 
 const CALL_TIMEOUT = 30 * 1000;
+const RECONNECT_TIMEOUT = 15 * 1000;
 
 export const registerSignaling = (io) => {
 
+    const getParticipant = (call, userId) => {
+        if (call.callerUserId === userId) return "caller";
+        if (call.receiverUserId === userId) return "receiver";
+        return null;
+    };
+
+    const getPeer = (call, role) => {
+        return role === "caller"
+            ? {
+                userId: call.receiverUserId,
+                socketId: call.receiverSocketId
+            }
+            : {
+                userId: call.callerUserId,
+                socketId: call.callerSocketId
+            };
+    };
+
+    const getSocketId = (call, role) => {
+        return role === "caller"
+            ? call.callerSocketId
+            : call.receiverSocketId;
+    };
+
+    const setSocketId = (call, role, socketId) => {
+        if (role === "caller") {
+            call.callerSocketId = socketId;
+        } else {
+            call.receiverSocketId = socketId;
+        }
+    };
+
+    const getCall = (callId, socket) => {
+        const call = activeCalls.get(callId) ||
+            pendingCalls.get(callId);
+
+        if (!call || !getParticipant(call, socket.data.userId)) {
+            return null;
+        }
+
+        return call;
+    };
+
+    const clearCall = (call) => {
+        if (!call) return;
+
+        clearTimeout(call.pendingTimer);
+
+        for (const timer of call.disconnectTimers.values()) {
+            clearTimeout(timer);
+        }
+
+        activeCalls.delete(call.callId);
+        pendingCalls.delete(call.callId);
+
+        if (userCalls.get(call.callerUserId) === call.callId) {
+            userCalls.delete(call.callerUserId);
+        }
+
+        if (userCalls.get(call.receiverUserId) === call.callId) {
+            userCalls.delete(call.receiverUserId);
+        }
+
+        const caller = io.sockets.sockets.get(call.callerSocketId);
+        const receiver = io.sockets.sockets.get(call.receiverSocketId);
+
+        if (caller) caller.data.callId = null;
+        if (receiver) receiver.data.callId = null;
+    };
+
+    const emitToPeer = (call, role, event, payload = {}) => {
+        const peer = getPeer(call, role);
+
+        if (peer.socketId) {
+            io.to(peer.socketId).emit(event, {
+                callId: call.callId,
+                ...payload
+            });
+        }
+    };
+
+    const handleDisconnect = (call, role, disconnectedSocketId) => {
+        if (!call) return;
+
+        // Ignore an old socket disconnecting after a new socket
+        // has already resumed the same call.
+        if (getSocketId(call, role) !== disconnectedSocketId) {
+            return;
+        }
+
+        setSocketId(call, role, null);
+
+        call.disconnectedUsers.add(
+            role === "caller"
+                ? call.callerUserId
+                : call.receiverUserId
+        );
+
+        emitToPeer(call, role, "call-peer-disconnected", {
+            userId: role === "caller"
+                ? call.callerUserId
+                : call.receiverUserId
+        });
+
+        clearTimeout(call.disconnectTimers.get(role));
+
+        const timer = setTimeout(() => {
+
+            if (!activeCalls.has(call.callId) &&
+                !pendingCalls.has(call.callId)) {
+                return;
+            }
+
+            if (getSocketId(call, role) !== null) return;
+
+            emitToPeer(call, role, "call-ended", {
+                reason: "connection-lost"
+            });
+
+            console.log(
+                "Call removed after reconnection timeout:",
+                call.callId
+            );
+
+            clearCall(call);
+
+        }, RECONNECT_TIMEOUT);
+
+        call.disconnectTimers.set(role, timer);
+
+        console.log(
+            "Call participant disconnected. Waiting for reconnection:",
+            call.callId,
+            role
+        );
+    };
+
     io.on("connection", (socket) => {
 
-        // Identity comes from verified JWT middleware
         const userId = socket.data.userId;
 
         if (!userId) {
@@ -18,106 +157,92 @@ export const registerSignaling = (io) => {
             return;
         }
 
-        // Automatically register authenticated user
         socket.join(`user:${userId}`);
 
         console.log("Authenticated user connected:", userId);
         console.log("Socket ID:", socket.id);
 
-        // Check whether a socket is busy
-        const isBusy = (socketId) => {
-            return (
-                activeCalls.has(socketId) ||
-                pendingCalls.has(socketId)
-            );
-        };
+        // Resume an existing call after Socket.IO reconnects.
+        const existingCallId = userCalls.get(userId);
 
-        // Clear pending call timer
-        const clearPendingTimer = (socketId) => {
+        if (existingCallId) {
 
-            const peerId = pendingCalls.get(socketId);
+            const call = activeCalls.get(existingCallId) ||
+                pendingCalls.get(existingCallId);
 
-            const timer =
-                pendingCallTimers.get(socketId) ||
-                (peerId && pendingCallTimers.get(peerId));
+            if (call) {
 
-            if (timer) {
-                clearTimeout(timer);
-            }
+                const role = getParticipant(call, userId);
 
-            pendingCallTimers.delete(socketId);
+                if (role) {
 
-            if (peerId) {
-                pendingCallTimers.delete(peerId);
-            }
-        };
+                    const oldSocketId = getSocketId(call, role);
 
-        // Clear pending call reservation
-        const clearPendingCall = (socketId) => {
+                    if (oldSocketId) {
+                        const oldSocket =
+                            io.sockets.sockets.get(oldSocketId);
 
-            const peerId = pendingCalls.get(socketId);
+                        if (oldSocket && oldSocket.id !== socket.id) {
+                            oldSocket.data.callId = null;
+                        }
+                    }
 
-            if (peerId) {
-                pendingCalls.delete(socketId);
-                pendingCalls.delete(peerId);
-            }
+                    setSocketId(call, role, socket.id);
+                    socket.data.callId = call.callId;
 
-            return peerId;
-        };
+                    clearTimeout(call.disconnectTimers.get(role));
+                    call.disconnectTimers.delete(role);
 
-        // Clear active call
-        const clearActiveCall = (socketId) => {
+                    call.disconnectedUsers.delete(userId);
 
-            const peerId = activeCalls.get(socketId);
+                    const peer = getPeer(call, role);
 
-            if (peerId) {
+                    socket.emit("call-session-resumed", {
+                        callId: call.callId,
+                        peerSocketId: peer.socketId,
+                        role,
+                        status: call.status
+                    });
 
-                activeCalls.delete(socketId);
-                activeCalls.delete(peerId);
+                    if (peer.socketId) {
+                        io.to(peer.socketId).emit(
+                            "call-peer-reconnected",
+                            {
+                                callId: call.callId,
+                                peerSocketId: socket.id,
+                                userId
+                            }
+                        );
+                    }
 
-                const peerSocket = io.sockets.sockets.get(peerId);
-
-                if (peerSocket) {
-                    peerSocket.data.callPeer = null;
+                    console.log(
+                        "Call session resumed:",
+                        call.callId,
+                        userId
+                    );
                 }
             }
+        }
 
-            const currentSocket = io.sockets.sockets.get(socketId);
-
-            if (currentSocket) {
-                currentSocket.data.callPeer = null;
-            }
-
-            return peerId;
-        };
-
-        // Start Call
+        // Start outgoing call
         socket.on("call-user", async ({ targetUserId }) => {
 
             try {
 
-                if (!targetUserId || typeof targetUserId !== "string") {
+                if (
+                    !targetUserId ||
+                    typeof targetUserId !== "string" ||
+                    targetUserId === userId
+                ) {
                     socket.emit("user-not-found");
                     return;
                 }
 
-                // Prevent calling yourself
-                if (targetUserId === userId) {
-                    socket.emit("user-not-found");
-                    return;
-                }
-
-                // Check caller availability
-                const callerSockets = await io
-                    .in(`user:${userId}`)
-                    .fetchSockets();
-
-                if (callerSockets.some(s => isBusy(s.id))) {
+                if (userCalls.has(userId)) {
                     socket.emit("user-busy");
                     return;
                 }
 
-                // Find receiver sessions
                 const targetSockets = await io
                     .in(`user:${targetUserId}`)
                     .fetchSockets();
@@ -127,161 +252,212 @@ export const registerSignaling = (io) => {
                     return;
                 }
 
-                // Check receiver availability
-                if (targetSockets.some(s => isBusy(s.id))) {
+                if (userCalls.has(targetUserId)) {
                     socket.emit("user-busy");
                     return;
                 }
 
-                // Select receiver
                 const receiver = targetSockets[0];
 
-                // Reserve both users
-                pendingCalls.set(socket.id, receiver.id);
-                pendingCalls.set(receiver.id, socket.id);
+                const callId = randomUUID();
 
-                console.log("Call ringing:", socket.id, receiver.id);
+                const call = {
+                    callId,
+                    callerUserId: userId,
+                    receiverUserId: targetUserId,
+                    callerSocketId: socket.id,
+                    receiverSocketId: receiver.id,
+                    status: "ringing",
+                    disconnectedUsers: new Set(),
+                    disconnectTimers: new Map(),
+                    pendingTimer: null
+                };
 
-                // Send incoming call
-                io.to(receiver.id).emit("incoming-call", {
+                pendingCalls.set(callId, call);
+
+                userCalls.set(userId, callId);
+                userCalls.set(targetUserId, callId);
+
+                socket.data.callId = callId;
+                receiver.data.callId = callId;
+
+                socket.emit("call-ringing", {
+                    callId,
+                    receiverSocketId: receiver.id
+                });
+
+                receiver.emit("incoming-call", {
+                    callId,
                     callerId: userId,
                     callerSocketId: socket.id,
                     callerName: socket.data.email
                 });
 
-                // Start timeout
-                const timeout = setTimeout(() => {
+                call.pendingTimer = setTimeout(() => {
 
-                    if (pendingCalls.get(socket.id) === receiver.id) {
+                    if (pendingCalls.has(callId)) {
 
-                        clearPendingTimer(socket.id);
-                        clearPendingCall(socket.id);
+                        emitToPeer(call, "caller", "call-timeout");
+                        emitToPeer(call, "receiver", "call-ended", {
+                            reason: "no-answer"
+                        });
 
-                        io.to(socket.id).emit("call-timeout");
-                        io.to(receiver.id).emit("call-ended");
+                        clearCall(call);
 
-                        console.log(
-                            "Call timed out:",
-                            socket.id,
-                            receiver.id
-                        );
+                        console.log("Call timed out:", callId);
                     }
 
                 }, CALL_TIMEOUT);
 
-                pendingCallTimers.set(socket.id, timeout);
-                pendingCallTimers.set(receiver.id, timeout);
+                console.log("Call ringing:", callId);
 
             } catch (error) {
-
                 console.error("Call error:", error);
             }
         });
 
-        // Accept Call
-        socket.on("accept-call", ({ callerSocketId }) => {
+        // Accept incoming call
+        socket.on("accept-call", ({ callId }) => {
+
+            const call = pendingCalls.get(callId);
 
             if (
-                pendingCalls.get(socket.id) !== callerSocketId ||
-                pendingCalls.get(callerSocketId) !== socket.id
+                !call ||
+                call.receiverUserId !== userId ||
+                call.receiverSocketId !== socket.id
             ) {
                 socket.emit("user-busy");
                 return;
             }
 
-            clearPendingTimer(socket.id);
+            clearTimeout(call.pendingTimer);
 
-            pendingCalls.delete(socket.id);
-            pendingCalls.delete(callerSocketId);
+            call.pendingTimer = null;
+            call.status = "active";
 
-            activeCalls.set(socket.id, callerSocketId);
-            activeCalls.set(callerSocketId, socket.id);
+            pendingCalls.delete(callId);
+            activeCalls.set(callId, call);
 
-            socket.data.callPeer = callerSocketId;
-
-            const callerSocket = io.sockets.sockets.get(callerSocketId);
+            const callerSocket =
+                io.sockets.sockets.get(call.callerSocketId);
 
             if (callerSocket) {
-                callerSocket.data.callPeer = socket.id;
+                callerSocket.data.callId = callId;
             }
 
-            io.to(callerSocketId).emit("call-accepted", {
-                receiverSocketId: socket.id
-            });
+            socket.emit("call-accepted-confirmation", { callId });
 
-            console.log("Call connected:", socket.id, callerSocketId);
+            if (callerSocket) {
+                callerSocket.emit("call-accepted", {
+                    callId,
+                    receiverSocketId: socket.id
+                });
+            }
+
+            console.log("Call accepted:", callId);
         });
 
-        // Reject Call
-        socket.on("reject-call", ({ callerSocketId }) => {
+        // Reject incoming call
+        socket.on("reject-call", ({ callId }) => {
+
+            const call = pendingCalls.get(callId);
 
             if (
-                pendingCalls.get(socket.id) === callerSocketId &&
-                pendingCalls.get(callerSocketId) === socket.id
+                !call ||
+                call.receiverUserId !== userId
             ) {
-
-                clearPendingTimer(socket.id);
-
-                pendingCalls.delete(socket.id);
-                pendingCalls.delete(callerSocketId);
-
-                io.to(callerSocketId).emit("call-rejected");
-
-                console.log("Call rejected:", socket.id);
+                return;
             }
+
+            emitToPeer(call, "receiver", "call-rejected");
+
+            clearCall(call);
+
+            console.log("Call rejected:", callId);
         });
 
-        // WebRTC Offer
-        socket.on("webrtc-offer", ({ targetSocketId, offer }) => {
+        // WebRTC offer
+        socket.on("webrtc-offer", ({ callId, offer }) => {
 
-            if (activeCalls.get(socket.id) !== targetSocketId) return;
+            const call = getCall(callId, socket);
 
-            io.to(targetSocketId).emit("webrtc-offer", {
+            if (!call || call.status !== "active") return;
+
+            const role = getParticipant(call, userId);
+            const peer = getPeer(call, role);
+
+            if (!peer.socketId || call.disconnectedUsers.size > 0) {
+                return;
+            }
+
+            io.to(peer.socketId).emit("webrtc-offer", {
+                callId,
                 offer,
                 senderId: socket.id
             });
         });
 
-        // WebRTC Answer
-        socket.on("webrtc-answer", ({ targetSocketId, answer }) => {
+        // WebRTC answer
+        socket.on("webrtc-answer", ({ callId, answer }) => {
 
-            if (activeCalls.get(socket.id) !== targetSocketId) return;
+            const call = getCall(callId, socket);
 
-            io.to(targetSocketId).emit("webrtc-answer", {
+            if (!call || call.status !== "active") return;
+
+            const role = getParticipant(call, userId);
+            const peer = getPeer(call, role);
+
+            if (!peer.socketId || call.disconnectedUsers.size > 0) {
+                return;
+            }
+
+            io.to(peer.socketId).emit("webrtc-answer", {
+                callId,
                 answer,
                 senderId: socket.id
             });
         });
 
-        // ICE Candidate
-        socket.on("ice-candidate", ({ targetSocketId, candidate }) => {
+        // ICE candidate
+        socket.on("ice-candidate", ({ callId, candidate }) => {
 
-            if (activeCalls.get(socket.id) !== targetSocketId) return;
+            const call = getCall(callId, socket);
 
-            io.to(targetSocketId).emit("ice-candidate", {
+            if (!call || call.status !== "active") return;
+
+            const role = getParticipant(call, userId);
+            const peer = getPeer(call, role);
+
+            if (!peer.socketId || call.disconnectedUsers.size > 0) {
+                return;
+            }
+
+            io.to(peer.socketId).emit("ice-candidate", {
+                callId,
                 candidate,
                 senderId: socket.id
             });
         });
 
-        // End Call
-        socket.on("end-call", () => {
+        // End call
+        socket.on("end-call", ({ callId } = {}) => {
 
-            clearPendingTimer(socket.id);
+            const id = callId || userCalls.get(userId);
 
-            // Only end the call associated with this socket
-            const peerId =
-                activeCalls.get(socket.id) ||
-                pendingCalls.get(socket.id);
+            const call = activeCalls.get(id) ||
+                pendingCalls.get(id);
 
-            if (peerId) {
-                io.to(peerId).emit("call-ended");
-            }
+            if (!call || !getParticipant(call, userId)) return;
 
-            clearActiveCall(socket.id);
-            clearPendingCall(socket.id);
+            const role = getParticipant(call, userId);
 
-            console.log("Call ended:", socket.id);
+            emitToPeer(call, role, "call-ended", {
+                reason: "user-ended"
+            });
+
+            clearCall(call);
+
+            console.log("Call ended:", id);
         });
 
         // Disconnect
@@ -289,20 +465,22 @@ export const registerSignaling = (io) => {
 
             console.log("User disconnected:", userId, socket.id);
 
-            clearPendingTimer(socket.id);
+            const callId = userCalls.get(userId);
 
-            const activePeer = clearActiveCall(socket.id);
+            if (!callId) return;
 
-            if (activePeer) {
-                io.to(activePeer).emit("call-ended");
+            const call = activeCalls.get(callId) ||
+                pendingCalls.get(callId);
+
+            if (!call) return;
+
+            const role = getParticipant(call, userId);
+
+            if (!role || getSocketId(call, role) !== socket.id) {
+                return;
             }
 
-            const pendingPeer = clearPendingCall(socket.id);
-
-            if (pendingPeer) {
-                io.to(pendingPeer).emit("call-ended");
-            }
+            handleDisconnect(call, role, socket.id);
         });
-
     });
 };
